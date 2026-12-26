@@ -1,0 +1,131 @@
+/// bloodcut: turns a folder of HTML scenes into a video.
+namespace bloodcut
+
+priv const HELP: str = "bloodcut render DIR [-o FILE.mp4] [--pages N] [--strict]   check, then make the video
+bloodcut check DIR                                          look for mistakes a viewer would notice
+bloodcut still DIR SECONDS FILE.png                         one frame
+bloodcut srt DIR FILE.srt                                   subtitles from words.json
+"
+
+@derive(std.Json) priv struct Finding { rule: str, scene: str, text: str, at: f64 }
+
+priv struct Options { command: str, dir: str, rest: Vec<str>, out: str, pages: u64, strict: bool }
+
+priv fn options(args: Vec<str>) -> Options fails { project.Bad } {
+    let o = Options { command: "", dir: "", rest: [], out: "", pages: 1, strict: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--strict" { o.strict = true }
+        else if a == "-o" || a == "--pages" {
+            if i >= args.len() { fail project.bad("$a needs a value") }
+            if a == "-o" { o.out = args[i].clone() } else {
+                o.pages = std.num.parse_u64(args[i]) ?? 0
+                if o.pages < 1 || o.pages > 8 { fail project.bad("--pages takes 1 to 8") }
+            }
+            i += 1
+        }
+        else if a.starts_with("-") { fail project.bad("unknown option $a") }
+        else if o.command.is_empty() { o.command = move a }
+        else if o.dir.is_empty() { o.dir = move a }
+        else { o.rest.push(move a) }
+    }
+    o
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// Where text can go without the app's own buttons covering it: top, bottom, left, right.
+priv fn safe_zones(info: render.Info) -> str {
+    if info.height > info.width && info.width == 1080 { "[[288,840,120,888],[840,1248,120,780]]" }
+    else { "[[60,${info.height - 60},130,${info.width - 130}]]" }
+}
+
+/// Reports what's wrong and returns how many findings there are. Fails only on real errors.
+priv fn inspect(mut b: browser.Browser, info: render.Info) -> u64
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { project.Bad } {
+    for n in info.notes { say("  note   $n") }
+    for e in info.errors { say("  ERROR  $e") }
+    for s in info.sounds { if !sound.known(s.name) { fail project.bad("there's no sound called ${s.name}") } }
+    let json = browser.eval(mut b, 0, "__bf.check(${safe_zones(info)})")?
+    let found = std.json.decode<Vec<Finding>>(json) ?? fail project.bad("the check's answer is broken: $json")
+    for f in found { say("  ${f.rule}  ${f.scene} at ${f.at}s: ${f.text}") }
+    if info.errors.len() > 0 { fail project.bad("${info.errors.len()} error(s) above need fixing first") }
+    found.len()
+}
+
+priv fn work(mut b: browser.Browser, o: Options, page: str, began: u64)
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { project.Bad } {
+    let info = render.info_of(browser.go(mut b, "file://$page")?)?
+    if o.command == "still" {
+        let t = std.num.parse_f64(o.rest[0]) ?? fail project.bad("${o.rest[0]} isn't a time in seconds")
+        let _ok = browser.eval(mut b, 0, "__bf.settle($t)")?
+        let id = browser.ask_picture(mut b, 0, "__bf.seek($t)")?
+        let png = browser.picture(mut b, id)?
+        try { std.sys.Fs.write(o.rest[1], png)? } catch { e => fail project.bad("can't write ${o.rest[1]}: $e") }
+        return
+    }
+    let found = inspect(mut b, info)?
+    let checked = std.sys.Clock.now()
+    say("check: $found finding(s), ${ms(began, checked)} ms")
+    if o.command == "check" { if o.strict && found > 0 { fail project.bad("--strict: fix the findings above") }; return }
+    if o.strict && found > 0 { fail project.bad("--strict: fix the findings above") }
+    if info.sounds.len() > 0 { say("sound: ${info.sounds.len()} cue(s) made from the scenes") }
+    let t = render.film(mut b, info, o.dir, project.read(page)?.contains("data-film="), o.out)?
+    say("render: ${t.frames} frames, ${t.drawn} drawn (the rest repeat), ${ms(checked, std.sys.Clock.now())} ms")
+    if t.still_for > 2.5 { say("  note   nothing moves for ${t.still_for}s from ${t.still_from}s") }
+    say(o.out)
+}
+
+priv fn ms(from: u64, to: u64) -> u64 { (to - from) / 1000000 }
+
+priv fn run(o: Options)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup }
+    fails { project.Bad } {
+    let began = std.sys.Clock.now()
+    let home = std.sys.Env.var("BLOODCUT_HOME") ?? fail project.bad("set BLOODCUT_HOME to the folder that has runtime/")
+    if !(std.sys.Fs.exists("$home/runtime/gsap.min.js") ?? false) { fail project.bad("$home/runtime/gsap.min.js is missing: run scripts/get-gsap.sh") }
+    if !o.dir.starts_with("/") { fail project.bad("give the project's full path, starting with /") }
+    if o.command == "srt" {
+        if o.rest.len() != 1 { fail project.bad("srt needs a file to write") }
+        let words = project.words_of(project.read(std.path.join(o.dir, "words.json"))?)?
+        let end = if words.len() > 0 { words[words.len() - 1].b + 1.0 } else { 0.0 }
+        try { std.sys.write_text(o.rest[0], captions.srt(words, end))? } catch { e => fail project.bad("can't write ${o.rest[0]}: $e") }
+        return
+    }
+    if o.command == "still" && o.rest.len() != 2 { fail project.bad("still needs a time and a file") }
+    if o.command == "render" && o.out.is_empty() { fail project.bad("render needs -o FILE.mp4") }
+    let size = project.size(project.read(std.path.join(o.dir, "index.html"))?)
+    let tmp = "/tmp/bloodcut-$began"
+    let page = "$tmp.html"
+    let ffmpeg = std.sys.Env.var("FFMPEG") ?? "ffmpeg"
+    try { std.sys.write_text(page, project.films(project.compile(o.dir, home)?, o.dir, tmp, ffmpeg)?)? } catch {
+        std.sys.IoError { .. } => fail project.bad("can't write $page"),
+        project.Bad { why } => fail project.bad(why),
+    }
+    let program = std.sys.Env.var("BLOOD_BROWSER") ?? "blood-browser"
+    let b = browser.open(program, if o.command == "render" { o.pages } else { 1u64 }, size.0, size.1)?
+    let done = try { Result<(), project.Bad>.Ok(work(mut b, o, page, began)?) } catch { e => Result<(), project.Bad>.Err(e) }
+    browser.close(move b)
+    if std.sys.Env.var("BLOODCUT_KEEP") is .None {
+        let _a = try { std.sys.Fs.remove(page)?; true } catch { _ => false }
+        for i in 1u64..100u64 {
+            let folder = "$tmp-film$i"
+            if !(std.sys.Fs.exists(folder) ?? false) { break }
+            let _c = try { std.sys.Fs.remove_tree(folder)?; true } catch { _ => false }
+        }
+    }
+    if done is .Err(e) { fail project.bad(e.why) }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        try {
+            let o = options(std.os.args())?
+            if o.command == "render" || o.command == "check" || o.command == "still" || o.command == "srt" { run(o)?; 0u8 }
+            else { say(HELP); 2u8 }
+        } catch { e => { say("bloodcut: ${e.why}"); 1u8 } }
+    }
+}

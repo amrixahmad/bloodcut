@@ -1,0 +1,6 @@
+html, body { margin: 0; width: 1080px; height: 1920px; overflow: hidden; background: #f3ede1; }
+#root { position: relative; width: 1080px; height: 1920px; overflow: hidden; font-family: "DejaVu Sans", Arial, sans-serif; color: #1d1c20; }
+.scene { position: absolute; inset: 0; }
+.at { position: absolute; }
+.card { background: #fff; border: 6px solid #1d1c20; box-shadow: 14px 14px 0 #d9402b; }
+.big { font-size: 120px; font-weight: 700; line-height: 1.1; }

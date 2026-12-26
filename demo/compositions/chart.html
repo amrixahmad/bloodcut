@@ -1,0 +1,17 @@
+<template>
+  <div id="chart-root" class="scene" data-composition-id="chart">
+    <div class="at big" style="left:130px;top:320px;font-size:84px">Frames drawn</div>
+    <div class="at" style="left:130px;top:520px;font-size:44px">Every frame</div>
+    <div id="chart-a" class="at" style="left:130px;top:590px;width:680px;height:130px;background:#1d1c20;transform-origin:left"></div>
+    <div class="at" style="left:130px;top:800px;font-size:44px">Only the ones that change</div>
+    <div id="chart-b" class="at" style="left:130px;top:870px;width:220px;height:130px;background:#d9402b;transform-origin:left"></div>
+  </div>
+  <script>
+    scene((tl) => {
+      tl.from("#chart-a", { scaleX: 0, duration: 0.6, ease: "power2.out" }, word("Repeated"));
+      tl.from("#chart-b", { scaleX: 0, duration: 0.4, ease: "power2.out" }, word("once"));
+      sfx("whoosh", word("Repeated"));
+      sfx("thud", word("once"));
+    });
+  </script>
+</template>

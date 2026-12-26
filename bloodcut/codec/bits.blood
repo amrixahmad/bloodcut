@@ -1,0 +1,52 @@
+/// Writes numbers a few bits at a time, as video and sound formats need.
+namespace bloodcut.codec
+
+pub struct Bits { out: Vec<u8>, acc: u64, n: u64 }
+
+pub fn Bits.new() -> Bits { Bits { out: Vec.with_capacity<u8>(65536), acc: 0, n: 0 } }
+
+/// Appends the low `count` bits of `value` (at most 32).
+@inline pub fn Bits.put(mut b: Bits, count: u64, value: u64) {
+    b.acc = (b.acc << count) | value
+    b.n += count
+    while b.n >= 8 {
+        b.n -= 8
+        b.out.push((b.acc >> b.n).to_u8())
+        b.acc = b.acc & ((1u64 << b.n) - 1)
+    }
+}
+
+/// How many bits an unsigned Exp-Golomb code takes.
+@inline pub fn ue_len(v: u64) -> u64 {
+    let x = v + 1
+    let n: u64 = 0
+    while (x >> n) > 1 { n += 1 }
+    2 * n + 1
+}
+
+@inline pub fn Bits.ue(mut b: Bits, v: u64) {
+    let len = ue_len(v)
+    if len <= 31 { b.put(len, v + 1) } else { b.put(len / 2, 0); b.put(len / 2 + 1, v + 1) }
+}
+
+@inline pub fn signed_code(v: i32) -> u64 { if v > 0 { (2 * v - 1).to_u64() } else { (-2 * v).to_u64() } }
+@inline pub fn Bits.se(mut b: Bits, v: i32) { b.ue(signed_code(v)) }
+
+/// A closing 1 bit, then zeros up to a whole byte.
+pub fn Bits.close(mut b: Bits) {
+    b.put(1, 1)
+    if b.n > 0 { let pad = 8 - b.n; b.put(pad, 0) }
+}
+
+/// Zeros up to a whole byte.
+pub fn Bits.align(mut b: Bits) { if b.n > 0 { let pad = 8 - b.n; b.put(pad, 0) } }
+
+test "golomb codes" {
+    let b = Bits.new()
+    b.ue(0); b.ue(1); b.ue(2); b.ue(3); b.se(-1)
+    b.close()
+    // 1 010 011 00100 011 1 -> 10100110 01000111
+    assert b.out.len() == 2
+    assert b.out[0] == 0xA6
+    assert b.out[1] == 0x47
+}

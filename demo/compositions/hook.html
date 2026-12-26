@@ -1,0 +1,16 @@
+<template>
+  <div id="hook-root" class="scene" data-composition-id="hook">
+    <div id="hook-card" class="at card" style="left:130px;top:420px;width:680px;padding:60px 40px;box-sizing:border-box">
+      <div class="big">Hello from HTML</div>
+    </div>
+    <svg class="at" style="left:130px;top:980px" width="700" height="60"><path id="hook-line" pathLength="100" d="M 10 30 C 180 0, 420 60, 680 25" fill="none" stroke="#d9402b" stroke-width="16" stroke-linecap="round" stroke-dasharray="100" stroke-dashoffset="100" /></svg>
+  </div>
+  <script>
+    scene((tl) => {
+      tl.fromTo("#hook-card", { scale: 0.6, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.35, ease: "back.out(2)" }, 0);
+      sfx("slap", 0.1);
+      tl.to("#hook-line", { strokeDashoffset: 0, duration: 0.5 }, word("video"));
+      sfx("marker", word("video"));
+    });
+  </script>
+</template>

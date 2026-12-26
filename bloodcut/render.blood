@@ -1,0 +1,87 @@
+/// Draws each different frame once, compresses it, mixes the sound and writes the MP4.
+namespace bloodcut.render
+
+@derive(std.Json) pub struct AudioClip { src: str, start: f64, volume: f64, from: f64, duration: f64 }
+@derive(std.Json) pub struct Info {
+    width: u64, height: u64, fps: f64, duration: f64,
+    errors: Vec<str>, notes: Vec<str>, sounds: Vec<bloodcut.sound.Cue>, audio: Vec<AudioClip>,
+}
+
+pub fn info_of(json: str) -> Info fails { bloodcut.project.Bad } {
+    try { std.json.decode<Info>(json)? } catch { std.json.Bad { .. } => fail bloodcut.project.bad("the page's description is broken: $json") }
+}
+
+pub struct Tally { frames: u64, drawn: u64, still_from: f64, still_for: f64 }
+
+/// Compression step for the pictures: lower is cleaner and bigger.
+priv const QP: u64 = 13
+priv const SOUND_RATE: u64 = 192000
+
+/// Every voice, music and effect on one track, exactly as long as the film.
+priv fn mixed(info: Info, dir: str, seconds: f64) -> Option<bloodcut.codec.mp4.Sound> needs { std.sys.Fs } fails { bloodcut.project.Bad } {
+    if info.audio.len() == 0 && info.sounds.len() == 0 { return Option<bloodcut.codec.mp4.Sound>.None }
+    let track = bloodcut.codec.mix.Track.new(seconds)
+    for a in info.audio {
+        let path = std.path.join(dir, a.src)
+        let bytes = try { std.sys.Fs.read(path)? } catch { e => fail bloodcut.project.bad("can't read $path: $e") }
+        track.add(bloodcut.codec.mix.read_wav(bytes, a.src)?, a.start, a.from, a.duration, a.volume)
+    }
+    if info.sounds.len() > 0 { track.add(bloodcut.codec.mix.read_wav(bloodcut.sound.wav(info.sounds, info.duration), "effects")?, 0.0, 0.0, 0.0, 0.8) }
+    track.limit(0.89)
+    Option<bloodcut.codec.mp4.Sound>.Some(bloodcut.codec.aac.encode(track.left, track.right, SOUND_RATE))
+}
+
+/// Unpacks a clip into numbered pictures at the film's frame rate.
+pub fn unpack(ffmpeg: str, file: str, folder: str, fps: str) -> u64 needs { std.sys.Process, std.sys.Fs } fails { bloodcut.project.Bad } {
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail bloodcut.project.bad("can't make $folder: $e") }
+    let cmd = std.sys.command(ffmpeg)
+    cmd.args = ["-nostdin", "-v", "error", "-i", file.clone(), "-vf", "fps=$fps", "-q:v", "2", "$folder/%05d.jpg"]
+    let done = try { std.sys.Process.run_status(cmd)? } catch { e => fail bloodcut.project.bad("can't start $ffmpeg: $e") }
+    if !(done.status is .Code { code: 0 }) { fail bloodcut.project.bad("can't read $file: ${done.stderr}") }
+    let made = std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>()
+    if made.len() == 0 { fail bloodcut.project.bad("$file has no pictures in it") }
+    made.len()
+}
+
+/// Renders the open page to `out`.
+pub fn film(mut b: bloodcut.browser.Browser, info: Info, dir: str, films: bool, out: str) -> Tally
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bloodcut.project.Bad } {
+    let frames = std.f64.ceil(info.duration * info.fps - 0.000001).to_u64()
+    let prints_json = bloodcut.browser.eval(mut b, 0, "__bf.fingerprints(${info.fps},$frames)")?
+    let prints = std.json.decode<Vec<u64>>(prints_json) ?? fail bloodcut.project.bad("the frame list is broken")
+    // the first frame of every run of equal frames, and how long each run is
+    let firsts: Vec<u64> = []
+    let runs: Vec<u64> = []
+    for f in 0..frames {
+        if f > 0 && prints[f] == prints[f - 1] { runs[runs.len() - 1] += 1 } else { firsts.push(f); runs.push(1) }
+    }
+    let longest: u64 = 0
+    let longest_at: u64 = 0
+    for i in 0..runs.len() { if runs[i] > longest { longest = runs[i]; longest_at = firsts[i] } }
+
+    let fps = info.fps.to_u64()
+    if fps.to_f64() != info.fps || fps == 0 { fail bloodcut.project.bad("the frame rate has to be a whole number, not ${info.fps}") }
+    // sound first: a bad audio file should stop the build before any drawing
+    let sound = mixed(info, dir, frames.to_f64() / info.fps)?
+    let film = bloodcut.codec.video.Encoder.new(info.width, info.height, QP, fps * 5)
+    // pages take turns: while one picture is being compressed, the next ones are already being drawn
+    let pages = b.sessions.len()
+    let asked: Vec<u64> = []
+    for i in 0..firsts.len() {
+        while asked.len() < firsts.len() && asked.len() < i + pages * 2 {
+            let k = asked.len()
+            if films && k >= pages && k / pages % 40 == 0 { bloodcut.browser.refresh(mut b, k % pages)? }
+            if films { let _ok = bloodcut.browser.eval(mut b, k % pages, "__bf.settle(${firsts[k]}/${info.fps})")? }
+            asked.push(bloodcut.browser.ask_picture(mut b, k % pages, "__bf.seek(${firsts[k]}/${info.fps})")?)
+        }
+        let png = bloodcut.browser.picture(mut b, asked[i])?
+        let img = try { image.decode(png, image.Caps.default())? } catch { e => fail bloodcut.project.bad("frame ${firsts[i]} came back broken: $e") }
+        if img.w.to_u64() != info.width || img.h.to_u64() != info.height { fail bloodcut.project.bad("frame ${firsts[i]} is ${img.w}x${img.h}, not ${info.width}x${info.height}") }
+        film.add(bloodcut.codec.video.from_rgba(img.pixels, info.width, info.height))
+        for _ in 1..runs[i] { film.hold() }
+    }
+    try { std.sys.Fs.write(out, bloodcut.codec.mp4.file(film, fps, sound))? } catch { e => fail bloodcut.project.bad("can't write $out: $e") }
+    Tally { frames, drawn: firsts.len(), still_from: tenth(longest_at.to_f64() / info.fps), still_for: tenth(longest.to_f64() / info.fps) }
+}
+
+priv fn tenth(x: f64) -> f64 { std.f64.round_ties_even(x * 10.0) / 10.0 }

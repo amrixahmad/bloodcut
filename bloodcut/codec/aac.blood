@@ -1,0 +1,250 @@
+/// An AAC-LC encoder for 48 kHz stereo. Long windows only.
+namespace bloodcut.codec.aac
+
+priv const TAU: f64 = 6.283185307179586
+priv const BANDS: u64 = 45
+/// How closely the hidden error follows how loud a band is (1 = fully).
+priv const SLOPE: f64 = 0.5
+
+/// A transform from 2048 samples to 1024 frequencies, with its sums worked out in advance.
+priv struct Mdct { window: Vec<f64>, pre_re: Vec<f64>, pre_im: Vec<f64>, post_re: Vec<f64>, post_im: Vec<f64>, turn_re: Vec<f64>, turn_im: Vec<f64> }
+
+priv fn Mdct.new() -> Mdct {
+    let m = Mdct { window: [], pre_re: [], pre_im: [], post_re: [], post_im: [], turn_re: [], turn_im: [] }
+    for i in 0u64..2048u64 {
+        let n = i.to_f64()
+        m.window.push(std.f64.sin(TAU / 4096.0 * (n + 0.5)))
+        m.pre_re.push(std.f64.cos(TAU / 4096.0 * n)); m.pre_im.push(-std.f64.sin(TAU / 4096.0 * n))
+    }
+    for k in 0u64..1024u64 {
+        let a = TAU / 2048.0 * 512.5 * (k.to_f64() + 0.5)
+        m.post_re.push(std.f64.cos(a)); m.post_im.push(-std.f64.sin(a))
+        m.turn_re.push(std.f64.cos(TAU * k.to_f64() / 2048.0)); m.turn_im.push(-std.f64.sin(TAU * k.to_f64() / 2048.0))
+    }
+    m
+}
+
+@overflow(wrap) priv fn Mdct.run(m: Mdct, x: [f64]) -> Vec<f64> requires x.len() >= 2048 {
+    let re = Vec.filled<f64>(2048, 0.0); let im = Vec.filled<f64>(2048, 0.0)
+    for i in 0u64..2048u64 {
+        let r: u64 = 0; let v = i
+        for _ in 0..11 { r = (r << 1) | (v & 1); v = v >> 1 }
+        let s = x[i] * m.window[i]
+        re[r] = s * m.pre_re[i]; im[r] = s * m.pre_im[i]
+    }
+    let half: u64 = 1
+    while half < 2048 {
+        let stride = 1024 / half
+        let at: u64 = 0
+        while at < 2048 {
+            for j in 0u64..half {
+                let c = m.turn_re[j * stride]; let s = m.turn_im[j * stride]
+                let p = at + j; let q = p + half
+                let a = re[q] * c - im[q] * s; let b = re[q] * s + im[q] * c
+                re[q] = re[p] - a; im[q] = im[p] - b
+                re[p] = re[p] + a; im[p] = im[p] + b
+            }
+            at += half * 2
+        }
+        half = half * 2
+    }
+    let out = Vec.with_capacity<f64>(1024)
+    for k in 0u64..1024u64 { out.push(2.0 * (re[k] * m.post_re[k] - im[k] * m.post_im[k])) }
+    out
+}
+
+/// One channel of one frame, ready to write.
+priv struct Channel { q: Vec<i32>, sf: Vec<i32>, book: Vec<u64>, bits: u64 }
+
+priv const LARGEST: [i32; 12] = [0, 1, 1, 2, 2, 4, 4, 7, 7, 12, 12, 16]
+priv fn has_sign(book: u64) -> bool { book == 1 || book == 2 || book == 5 || book == 6 }
+
+/// Where a group of values sits in its code book.
+@overflow(wrap) priv fn slot(book: u64, q: Vec<i32>, at: u64) -> u64 {
+    let big = LARGEST[book]
+    let size: u64 = if book < 5 { 4 } else { 2 }
+    let i: i32 = 0
+    for j in 0u64..size {
+        let v = q[at + j]
+        i = if has_sign(book) { i * (2 * big + 1) + v + big } else { i * (big + 1) + std.num.min(if v < 0 { -v } else { v }, big) }
+    }
+    bloodcut.codec.aactab.BOOK_AT[book - 1] + i.to_u64()
+}
+
+@inline priv fn top_bit(v: u64) -> u64 { let n: u64 = 0; while (v >> n) > 1 { n += 1 }; n }
+
+@overflow(wrap) priv fn band_bits(book: u64, q: Vec<i32>, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let size: u64 = if book < 5 { 4 } else { 2 }
+    let at = from
+    while at < to { n += bloodcut.codec.aactab.BITS[slot(book, q, at)].to_u64(); at += size }
+    if !has_sign(book) { for i in from..to { if q[i] != 0 { n += 1; let a = (if q[i] < 0 { -q[i] } else { q[i] }).to_u64(); if a >= 16 { n += 2 * top_bit(a) - 3 } } } }
+    n
+}
+
+/// Rounds the spectrum so each band's error stays under `allowed`, and picks the cheapest code books.
+priv fn shape(x: Vec<f64>, allowed: Vec<f64>) -> Channel {
+    let q = Vec.filled<i32>(1024, 0)
+    let sf: Vec<i32> = []
+    let last: i32 = -1000
+    for b in 0u64..BANDS {
+        let from = bloodcut.codec.aactab.BANDS[b]; let to = bloodcut.codec.aactab.BANDS[b + 1]
+        let roots: f64 = 0.0; let top: f64 = 0.0
+        for i in from..to { let a = std.f64.abs(x[i]); roots += std.f64.sqrt(a); top = std.num.max(top, a) }
+        let s: i32 = if roots <= 0.0 { 100 } else { 100 + std.f64.floor(8.0 / 3.0 * std.f64.log2(allowed[b] * 6.75 / roots)).to_i32() }
+        if top > 0.0 { s = std.num.max(s, 100 + std.f64.ceil(4.0 * std.f64.log2(top) - 52.0 / 3.0 * 4.0 + 0.1).to_i32()) }
+        s = std.num.clamp(s, 1, 254)
+        if last > -1000 { s = std.num.clamp(s, last - 59, last + 59) }
+        let scale = std.f64.exp2(-3.0 / 16.0 * (s - 100).to_f64())
+        let any = false
+        for i in from..to {
+            let a = std.f64.abs(x[i])
+            let v = std.num.min((std.f64.sqrt(a * std.f64.sqrt(a)) * scale + 0.4054).to_i32(), 8191)
+            if v > 0 { any = true }
+            q[i] = if x[i] < 0.0 { -v } else { v }
+        }
+        sf.push(s)
+        if any { last = s }
+    }
+    choose(move q, move sf)
+}
+
+/// Picks a code book per band, counting the cost of switching.
+priv fn choose(move q: Vec<i32>, move sf: Vec<i32>) -> Channel {
+    let none: u64 = 1000000000
+    let cost = Vec.filled<u64>(BANDS * 12, none); let from_book = Vec.filled<u64>(BANDS * 12, 0)
+    for b in 0u64..BANDS {
+        let lo = bloodcut.codec.aactab.BANDS[b]; let hi = bloodcut.codec.aactab.BANDS[b + 1]
+        let top: i32 = 0
+        for i in lo..hi { top = std.num.max(top, if q[i] < 0 { -q[i] } else { q[i] }) }
+        let best = none; let best_book: u64 = 0
+        if b > 0 { for k in 0u64..12u64 { let c = cost[(b - 1) * 12 + k]; if c < best { best = c; best_book = k } } } else { best = 0 }
+        for k in 0u64..12u64 {
+            let fits = if k == 0 { top == 0 } else if k == 11 { true } else { top <= LARGEST[k] }
+            if !fits || (top == 0 && k != 0) { continue }
+            let own = if k == 0 { 0u64 } else { band_bits(k, q, lo, hi) }
+            let stay = if b > 0 { cost[(b - 1) * 12 + k] } else { none }
+            if stay <= best + 9 { cost[b * 12 + k] = stay + own; from_book[b * 12 + k] = k }
+            else { cost[b * 12 + k] = best + 9 + own; from_book[b * 12 + k] = best_book }
+        }
+    }
+    let book = Vec.filled<u64>(BANDS, 0)
+    let best = none; let k: u64 = 0
+    for i in 0u64..12u64 { if cost[(BANDS - 1) * 12 + i] < best { best = cost[(BANDS - 1) * 12 + i]; k = i } }
+    let b = BANDS
+    while b > 0 { b -= 1; book[b] = k; k = from_book[b * 12 + k] }
+    let bits = best + 20
+    let last: i32 = -1000
+    for i in 0u64..BANDS {
+        if book[i] == 0 { continue }
+        if last > -1000 { bits += bloodcut.codec.aactab.SF_BITS[(sf[i] - last + 60).to_u64()].to_u64() } else { bits += 1 }
+        last = sf[i]
+    }
+    Channel { q, sf, book, bits }
+}
+
+priv fn write(mut o: bloodcut.codec.Bits, c: Channel) {
+    let gain: i32 = 100
+    for b in 0u64..BANDS { if c.book[b] != 0 { gain = c.sf[b]; break } }
+    o.put(8, gain.to_u64())
+    let b: u64 = 0
+    while b < BANDS {
+        let end = b
+        while end < BANDS && c.book[end] == c.book[b] { end += 1 }
+        o.put(4, c.book[b])
+        let run = end - b
+        while run >= 31 { o.put(5, 31); run -= 31 }
+        o.put(5, run)
+        b = end
+    }
+    let last = gain
+    for i in 0u64..BANDS { if c.book[i] != 0 {
+        let k = (c.sf[i] - last + 60).to_u64()
+        o.put(bloodcut.codec.aactab.SF_BITS[k].to_u64(), bloodcut.codec.aactab.SF_CODE[k].to_u64())
+        last = c.sf[i]
+    } }
+    o.put(3, 0) // no pulses, noise shaping or gain control
+    for i in 0u64..BANDS {
+        let book = c.book[i]
+        if book == 0 { continue }
+        let size: u64 = if book < 5 { 4 } else { 2 }
+        let at = bloodcut.codec.aactab.BANDS[i]; let to = bloodcut.codec.aactab.BANDS[i + 1]
+        while at < to {
+            let k = slot(book, c.q, at)
+            o.put(bloodcut.codec.aactab.BITS[k].to_u64(), bloodcut.codec.aactab.CODES[k].to_u64())
+            if !has_sign(book) {
+                for j in 0u64..size { if c.q[at + j] != 0 { o.put(1, if c.q[at + j] < 0 { 1u64 } else { 0u64 }) } }
+                if book == 11 { for j in 0u64..size {
+                    let a = (if c.q[at + j] < 0 { -c.q[at + j] } else { c.q[at + j] }).to_u64()
+                    if a >= 16 { let n = top_bit(a); for _ in 4u64..n { o.put(1, 1) }; o.put(1, 0); o.put(n, a - (1u64 << n)) }
+                } }
+            }
+            at += size
+        }
+    }
+}
+
+/// How much error each band can hide, in the same units as the spectrum's energy.
+priv fn hidden(x: Vec<f64>, ease: f64) -> Vec<f64> {
+    let e: Vec<f64> = []
+    for b in 0u64..BANDS {
+        let s: f64 = 0.0
+        for i in bloodcut.codec.aactab.BANDS[b]..bloodcut.codec.aactab.BANDS[b + 1] { s += x[i] * x[i] }
+        e.push(s)
+    }
+    let out: Vec<f64> = []
+    for b in 0u64..BANDS {
+        // loud neighbours hide error too, more upwards than downwards
+        let near = e[b]
+        if b > 0 { near = std.num.max(near, e[b - 1] * 0.03) }
+        if b + 1 < BANDS { near = std.num.max(near, e[b + 1] * 0.003) }
+        // error grows slower than loudness: the strongest bands carry the voice, so they stay cleanest
+        let width = (bloodcut.codec.aactab.BANDS[b + 1] - bloodcut.codec.aactab.BANDS[b]).to_f64()
+        let level = std.f64.log2(near / width + 1.0) * SLOPE
+        out.push(width * std.num.max(std.f64.exp2(level + ease / 3.0103), 0.5))
+    }
+    out
+}
+
+/// Compresses two channels (samples from -1 to 1) at about `rate` bits a second.
+pub fn encode(left: Vec<f64>, right: Vec<f64>, rate: u64) -> bloodcut.codec.mp4.Sound requires left.len() == right.len() {
+    let m = Mdct.new()
+    let n = left.len()
+    let count = (n + 1024 + 1023) / 1024
+    let budget = rate * 1024 / 48000
+    let spare = budget * 2
+    let frames: Vec<Vec<u8>> = []
+    let mid = Vec.filled<f64>(2048, 0.0); let side = Vec.filled<f64>(2048, 0.0)
+    for f in 0u64..count {
+        // samples from one frame back to one frame on
+        for i in 0u64..1024u64 { mid[i] = mid[i + 1024]; side[i] = side[i + 1024] }
+        let before: f64 = 0.0; let after: f64 = 0.0
+        for i in 0u64..1024u64 {
+            let k = f * 1024 + i
+            let l = if k < n { left[k] * 32768.0 } else { 0.0 }; let r = if k < n { right[k] * 32768.0 } else { 0.0 }
+            mid[1024 + i] = 0.5 * (l + r); side[1024 + i] = 0.5 * (l - r)
+            before += mid[i] * mid[i]; after += mid[1024 + i] * mid[1024 + i]
+        }
+        let xm = m.run(mid); let xs = m.run(side)
+        // a sudden hit gets finer steps, so its error isn't heard in the quiet just before it
+        let hit = after > before * 8.0 + 1000000.0
+        let limit = std.num.min(12000u64, if hit { budget + spare } else { budget + spare / 4 })
+        let ease: f64 = if hit { -6.0 } else { 0.0 }
+        let a = shape(xm, hidden(xm, ease)); let b = shape(xs, hidden(xs, ease))
+        while a.bits + b.bits + 30 > limit && ease < 90.0 {
+            ease += 1.5
+            a = shape(xm, hidden(xm, ease)); b = shape(xs, hidden(xs, ease))
+        }
+        let o = bloodcut.codec.Bits.new()
+        o.put(3, 1); o.put(4, 0); o.put(1, 1)
+        o.put(1, 0); o.put(2, 0); o.put(1, 0); o.put(6, BANDS); o.put(1, 0)
+        o.put(2, 2) // both channels as middle and side
+        write(mut o, a); write(mut o, b)
+        o.put(3, 7)
+        o.align()
+        let used = o.out.len() * 8
+        spare = std.num.min(budget * 4, if used > budget { spare - std.num.min(spare, used - budget) } else { spare + budget - used })
+        frames.push(o.out.clone())
+    }
+    bloodcut.codec.mp4.Sound { frames, config: [0x11, 0x90], length: n, delay: 1024, rate: 48000 }
+}

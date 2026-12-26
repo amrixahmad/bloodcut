@@ -1,0 +1,14 @@
+# Only these are the project; anything else in this folder is local scratch.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/THIRD-PARTY-NOTICES.md
+!/LICENSES/
+!/Dockerfile
+!/bloodcut/
+!/demo/
+!/scripts/
+.blood/
+renders/
+/bloodcut/runtime/gsap.min.js

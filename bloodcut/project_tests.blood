@@ -1,0 +1,22 @@
+namespace bloodcut.project
+
+test "attributes and templates" {
+    assert (attr("<div id=\"a\" data-start=\"2.5\">", "data-start") ?? "") == "2.5"
+    assert attr("<div id=\"a\">", "data-start") is .None
+    assert template_body("x<template><b>1</b></template>y") == "<b>1</b>"
+}
+
+test "wire makes the page offline" {
+    let page = wire("<head><script src=\"https://cdn/gsap@3/gsap.min.js\"></script></head>", "/p", "/h", "[]")
+    assert !page.contains("https://")
+    assert page.contains("file:///h/runtime/gsap.min.js")
+    assert page.contains("runtime.js")
+}
+
+test "captions break on punctuation, beats and length" {
+    let words = words_of("[{\"w\":\"Your\",\"a\":0.0,\"b\":0.1,\"beat\":\"h\"},{\"w\":\"site,\",\"a\":0.2,\"b\":0.5,\"beat\":\"h\"},{\"w\":\"is\",\"a\":0.6,\"b\":0.7,\"beat\":\"h\"},{\"w\":\"live\",\"a\":0.8,\"b\":1.0,\"beat\":\"x\"}]")?
+    let groups = bloodcut.captions.group(words, 3.0, 20.0)
+    assert groups.len() == 3
+    assert groups[0].words.len() == 2
+    assert bloodcut.captions.srt(words, 3.0).starts_with("1\n00:00:00,000 --> 00:00:00,550\nYour site,\n\n")
+}

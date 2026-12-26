@@ -1,0 +1,22 @@
+/// Test tool: compress a WAV into an MP4 with a blank picture. try_sound IN.wav RATE OUT.mp4 MIXED.raw
+namespace bloodcut.codec.trialsound
+
+pub fn main() fails { std.sys.IoError, bloodcut.project.Bad, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        let w = bloodcut.codec.mix.read_wav(std.sys.Fs.read(a[0])?, a[0])?
+        let seconds = (w.samples.len() / w.channels).to_f64() / 48000.0
+        let t = bloodcut.codec.mix.Track.new(seconds)
+        t.add(w, 0.0, 0.0, 0.0, 1.0)
+        let t0 = std.perf.now_ns()
+        let s = bloodcut.codec.aac.encode(t.left, t.right, std.num.parse_u64(a[1])?)
+        let took = (std.perf.now_ns() - t0) / 1000000
+        let bytes: u64 = 0; let most: u64 = 0
+        for f in s.frames { bytes += f.len(); most = std.num.max(most, f.len()) }
+        std.sys.Stdio.eprintln("${s.frames.len()} frames, $bytes bytes, ${(bytes * 8).to_f64() / seconds / 1000.0} kb/s, biggest $most, $took ms for $seconds s")
+        let e = bloodcut.codec.video.Encoder.new(64, 64, 30, 150)
+        e.add(bloodcut.codec.video.blank(64, 64))
+        for _ in 1u64..(seconds * 30.0).to_u64() { e.hold() }
+        std.sys.Fs.write(a[2], bloodcut.codec.mp4.file(e, 30, Option<bloodcut.codec.mp4.Sound>.Some(s)))?
+    }
+}

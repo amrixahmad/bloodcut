@@ -1,0 +1,85 @@
+/// Reads WAV files and mixes them onto one stereo track.
+namespace bloodcut.codec.mix
+
+pub struct Wave { channels: u64, rate: u64, samples: Vec<f64> }
+pub struct Track { left: Vec<f64>, right: Vec<f64> }
+
+priv fn n32(b: Vec<u8>, at: u64) -> u64 { b[at].to_u64() + b[at + 1].to_u64() * 256 + b[at + 2].to_u64() * 65536 + b[at + 3].to_u64() * 16777216 }
+priv fn n16(b: Vec<u8>, at: u64) -> u64 { b[at].to_u64() + b[at + 1].to_u64() * 256 }
+
+pub fn read_wav(b: Vec<u8>, name: str) -> Wave fails { bloodcut.project.Bad } {
+    if b.len() < 44 || b[0] != 'R' || b[8] != 'W' { fail bloodcut.project.bad("$name isn't a WAV file") }
+    let at: u64 = 12; let channels: u64 = 0; let rate: u64 = 0; let depth: u64 = 0; let kind: u64 = 0
+    while at + 8 <= b.len() {
+        let size = n32(b, at + 4); let body = at + 8
+        if b[at] == 'f' && b[at + 1] == 'm' && body + 16 <= b.len() {
+            kind = n16(b, body); channels = n16(b, body + 2); rate = n32(b, body + 4); depth = n16(b, body + 14)
+        }
+        if b[at] == 'd' && b[at + 1] == 'a' {
+            if depth != 16 || rate != 48000 || channels < 1 || channels > 2 || (kind != 1 && kind != 65534) {
+                fail bloodcut.project.bad("$name has to be 16-bit, 48 kHz, mono or stereo (it's $depth-bit, $rate Hz, $channels channels)")
+            }
+            let samples: Vec<f64> = []
+            let k = body; let end = std.num.min(body + size, b.len())
+            while k + 2 <= end { let v = n16(b, k).to_i64(); samples.push((if v > 32767 { v - 65536 } else { v }).to_f64() / 32768.0); k += 2 }
+            return Wave { channels, rate, samples }
+        }
+        at = body + size + size % 2
+    }
+    fail bloodcut.project.bad("$name has no sound in it")
+}
+
+pub fn Track.new(seconds: f64) -> Track {
+    let n = std.f64.ceil(seconds * 48000.0 - 0.000001).to_u64()
+    Track { left: Vec.filled<f64>(n, 0.0), right: Vec.filled<f64>(n, 0.0) }
+}
+
+/// Adds a clip at `start`, playing it from `from`, for `duration` seconds (0 means to its end).
+pub fn Track.add(mut t: Track, w: Wave, start: f64, from: f64, duration: f64, volume: f64) {
+    let have = w.samples.len() / w.channels
+    let skip = std.num.min((std.num.max(from, 0.0) * 48000.0).to_u64(), have)
+    let n = have - skip
+    if duration > 0.0 { n = std.num.min(n, (duration * 48000.0).to_u64()) }
+    let at = (std.num.max(start, 0.0) * 48000.0).to_u64()
+    for i in 0u64..n {
+        if at + i >= t.left.len() { break }
+        let k = (skip + i) * w.channels
+        t.left[at + i] += w.samples[k] * volume
+        t.right[at + i] += w.samples[k + w.channels - 1] * volume
+    }
+}
+
+/// Turns peaks down just before they pass `top`, and lets go gently afterwards.
+pub fn Track.limit(mut t: Track, top: f64) {
+    let ahead: u64 = 240
+    let n = t.left.len()
+    let want = Vec.filled<f64>(n + 2 * ahead, 1.0)
+    for i in 0u64..n {
+        let peak = std.num.max(std.f64.abs(t.left[i]), std.f64.abs(t.right[i]))
+        if peak > top { let g = top / peak; let from = i - std.num.min(i, ahead); for j in from..i + 1 { want[j] = std.num.min(want[j], g) } }
+    }
+    let held: f64 = 1.0
+    for i in 0u64..n { held = std.num.min(want[i], held + (1.0 - held) * 0.0004); want[i] = held }
+    // averaging the last `ahead` gains ramps in, and still reaches full strength in time
+    let sum = ahead.to_f64()
+    let past = Vec.filled<f64>(ahead, 1.0)
+    for i in 0u64..n {
+        let k = i % ahead
+        sum += want[i] - past[k]; past[k] = want[i]
+        let g = std.num.min(sum / ahead.to_f64(), 1.0)
+        t.left[i] = t.left[i] * g; t.right[i] = t.right[i] * g
+    }
+}
+
+test "clips land in place and peaks stay under the limit" {
+    let t = Track.new(1.0)
+    let w = Wave { channels: 1, rate: 48000, samples: Vec.filled<f64>(4800, 0.9) }
+    t.add(w, 0.5, 0.0, 0.0, 1.0); t.add(w, 0.5, 0.0, 0.0, 1.0)
+    assert t.left[23999] == 0.0
+    assert t.right[24000] == 1.8
+    t.limit(0.89)
+    let top: f64 = 0.0
+    for v in t.left { top = std.num.max(top, v) }
+    assert top <= 0.8901
+    assert top > 0.85
+}

@@ -1,0 +1,172 @@
+/// Drives Blood Browser over the DevTools protocol: one socket, several pages, each in its own process.
+namespace bloodcut.browser
+
+pub struct Browser { child: std.sys.IoChild, conn: http.WsConn, sessions: Vec<str>, next_id: u64, early: Map<u64, str> }
+
+priv const WAIT_NS: u64 = 60_000_000_000
+
+priv fn soon() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + WAIT_NS }
+
+/// Starts the browser and opens `pages` pages of the given size.
+pub fn open(program: str, pages: u64, width: u64, height: u64) -> Browser
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bloodcut.project.Bad } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["serve", "--cdp", "--port=0", "--no-first-page", "--process-per-page"]
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => fail bloodcut.project.bad("can't start $program: $e") }
+    let said = std.bytes.Bytes.new()
+    let url = ""
+    for _ in 0..50 {
+        let _n = child.read_stdout_within(mut said, 200_000_000) ?? 0
+        let text = said.to_str() ?? ""
+        let at = text.find("ws://") ?? text.len()
+        let end = text.find_from("\n", at) ?? text.len()
+        if at < end && end < text.len() { url = text[at..end].trim().clone(); break }
+    }
+    if url.is_empty() { child.abort(); fail bloodcut.project.bad("$program never said where it's listening") }
+    let limits = http.WsClientConfig { max_frame_bytes: 67_108_864, max_message_bytes: 67_108_864 }
+    let dial = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, client: limits }
+    let conn = try { http.WsConn.connect(url, [], Option.None, dial)? } catch {
+        e => { child.abort(); fail bloodcut.project.bad("can't reach the browser: $e") }
+    }
+    let b = Browser { child, conn, sessions: [], next_id: 1, early: Map.new() }
+    let added = try { Result<(), bloodcut.project.Bad>.Ok(add_pages(mut b, pages, width, height)?) } catch { e => Result<(), bloodcut.project.Bad>.Err(e) }
+    if added is .Err(e) { close(move b); fail bloodcut.project.bad(e.why) }
+    b
+}
+
+priv fn add_pages(mut b: Browser, pages: u64, width: u64, height: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bloodcut.project.Bad } {
+    for _ in 0..pages {
+        let made = call(mut b, "", "Target.createTarget", "{\"url\":\"about:blank\"}")?
+        let target = text_at(made, "targetId")?
+        let joined = call(mut b, "", "Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}")?
+        let session = text_at(joined, "sessionId")?
+        let _a = call(mut b, session, "Page.enable", "{}")?
+        let _b = call(mut b, session, "Runtime.enable", "{}")?
+        let _c = call(mut b, session, "Emulation.setDeviceMetricsOverride", "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":1,\"mobile\":false}")?
+        b.sessions.push(move session)
+    }
+}
+
+pub fn close(move b: Browser) needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Browser { child, conn, .. } = move b
+    conn.abort()
+    child.abort()
+}
+
+priv fn text_at(json: str, key: str) -> str fails { bloodcut.project.Bad } {
+    try { std.json.Cursor.new(json).field(key)?.as_str()? } catch { std.json.Bad { .. } => fail bloodcut.project.bad("the browser's reply has no $key") }
+}
+
+/// Sends one command and returns its id, without waiting for the answer.
+pub fn send(mut b: Browser, session: str, method: str, params: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bloodcut.project.Bad } {
+    let id = b.next_id
+    b.next_id += 1
+    let to = if session.is_empty() { "" } else { ",\"sessionId\":\"$session\"" }
+    let text = "{\"id\":$id,\"method\":\"$method\",\"params\":$params$to}"
+    try { b.conn.send_text(text, soon())? } catch { e => fail bloodcut.project.bad("$method wasn't sent: $e") }
+    id
+}
+
+/// The `result` of the command with this id. Answers to other commands are kept for later.
+pub fn answer(mut b: Browser, id: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bloodcut.project.Bad } {
+    while true {
+        if b.early.remove(id) is .Some(kept) { return result_of(kept)? }
+        let event = try { b.conn.next_event(soon())? } catch { e => fail bloodcut.project.bad("the browser stopped answering: $e") }
+        match move event {
+            .Some(.Message(.Text(text))) => {
+                let got = std.json.Cursor.new(text).u64_or("id", 0) ?? 0
+                if got == id { return result_of(text)? }
+                if got > 0 { b.early.insert(got, text.clone()) }
+            },
+            .Some(_) => (),
+            .None => fail bloodcut.project.bad("the browser closed the connection"),
+        }
+    }
+    ""
+}
+
+priv fn result_of(text: str) -> str fails { bloodcut.project.Bad } {
+    let c = std.json.Cursor.new(text)
+    let raw = c.get_field("result") ?? Option<std.json.Cursor>.None
+    if raw is .Some(r) {
+        return std.text.from_utf8_lossy(r.raw() ?? fail bloodcut.project.bad("the browser sent broken JSON"))
+    }
+    fail bloodcut.project.bad("the browser refused: $text")
+}
+
+pub fn call(mut b: Browser, session: str, method: str, params: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bloodcut.project.Bad } {
+    let id = send(mut b, session, method, params)?
+    answer(mut b, id)?
+}
+
+/// Runs JavaScript that returns a string (or a promise of one).
+pub fn eval(mut b: Browser, page: u64, code: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bloodcut.project.Bad } {
+    let session = b.sessions[page].clone()
+    let quoted = std.json.encode<str>(code)
+    let reply = call(mut b, session, "Runtime.evaluate", "{\"expression\":$quoted,\"returnByValue\":true,\"awaitPromise\":true}")?
+    let c = std.json.Cursor.new(reply)
+    let value: Option<str> = try { c.field("result")?.opt_str("value")? } catch { std.json.Bad { .. } => Option<str>.None }
+    let threw = (c.get_field("exceptionDetails") ?? Option<std.json.Cursor>.None) is .Some(_)
+    if threw { fail bloodcut.project.bad("the page's JavaScript failed: $reply") }
+    value ?? ""
+}
+
+/// Opens the page everywhere and waits until every part of it has loaded.
+pub fn go(mut b: Browser, url: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bloodcut.project.Bad } {
+    let ids: Vec<u64> = []
+    for i in 0..b.sessions.len() {
+        let session = b.sessions[i].clone()
+        ids.push(send(mut b, session, "Page.navigate", "{\"url\":\"$url\"}")?)
+    }
+    for id in ids { let _r = answer(mut b, id)? }
+    let info = ""
+    for i in 0..b.sessions.len() {
+        let wait = "(async()=>{for(let i=0;i<600&&!(location.href.startsWith('file:')&&document.readyState==='complete');i++)await new Promise(r=>setTimeout(r,25));if(!window.__bf)throw new Error('the page did not load');return __bf.ready()})()"
+        info = eval(mut b, i, wait)?
+    }
+    info
+}
+
+/// Opens the same page afresh. Blood Browser keeps every picture a page has shown until the page goes away.
+pub fn refresh(mut b: Browser, page: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bloodcut.project.Bad } {
+    let _gone = eval(mut b, page, "(window.__old = 1, 'ok')")?
+    let session = b.sessions[page].clone()
+    let _r = call(mut b, session, "Page.reload", "{}")?
+    let wait = "(async()=>{for(let i=0;i<600&&!(!window.__old&&window.__bf&&document.readyState==='complete');i++)await new Promise(r=>setTimeout(r,25));if(!window.__bf||window.__old)throw new Error('the page did not reload');return __bf.ready()})()"
+    // the first tries can land in the old page while it's being torn down
+    for _ in 0..20 {
+        let up = try { let _i = eval(mut b, page, wait)?; true } catch { bloodcut.project.Bad { why } => if why.contains("context") { false } else { fail bloodcut.project.bad(why) } }
+        if up { return }
+    }
+    fail bloodcut.project.bad("the page never came back after a reload")
+}
+
+/// Asks page `page` for a picture of `code`'s moment. Pair with `picture`.
+pub fn ask_picture(mut b: Browser, page: u64, code: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bloodcut.project.Bad } {
+    let session = b.sessions[page].clone()
+    let quoted = std.json.encode<str>(code)
+    let _seek = send(mut b, session, "Runtime.evaluate", "{\"expression\":$quoted}")?
+    send(mut b, session, "Page.captureScreenshot", "{\"format\":\"png\",\"optimizeForSpeed\":true}")?
+}
+
+pub fn picture(mut b: Browser, id: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bloodcut.project.Bad } {
+    let reply = answer(mut b, id)?
+    // the seek that went just before it
+    if b.early.remove(id - 1) is .Some(seek) {
+        if seek.contains("exceptionDetails") { fail bloodcut.project.bad("a scene's animation failed: $seek") }
+    }
+    try { std.enc.base64_decode_vec(std.json.Cursor.new(reply).field("data")?.as_str_raw()?, std.enc.Base64.Standard)? } catch {
+        _ => fail bloodcut.project.bad("the browser sent a broken picture"),
+    }
+}

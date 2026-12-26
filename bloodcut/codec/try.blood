@@ -1,0 +1,29 @@
+/// Test tool: compress numbered PNGs and save both the MP4 and the pixels a correct player must show.
+/// try FOLDER COUNT QP OUT.mp4 SEEN.yuv
+namespace bloodcut.codec.trial
+
+pub fn main() fails { std.sys.IoError, image.Error, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        let n = std.num.parse_u64(a[1])?; let qp = std.num.parse_u64(a[2])?
+        let e = bloodcut.codec.video.Encoder.new(16, 16, qp, 150)
+        let seen: Vec<u8> = []
+        let decode: u64 = 0; let convert: u64 = 0; let encode: u64 = 0
+        for i in 0..n {
+            let t0 = std.perf.now_ns()
+            let img = image.decode(std.sys.Fs.read("${a[0]}/$i.png")?, image.Caps.default())?
+            let t1 = std.perf.now_ns()
+            if i == 0 { e = bloodcut.codec.video.Encoder.new(img.w.to_u64(), img.h.to_u64(), qp, 150) }
+            let f = bloodcut.codec.video.from_rgba(img.pixels, img.w.to_u64(), img.h.to_u64())
+            let t2 = std.perf.now_ns()
+            e.add(move f)
+            let t3 = std.perf.now_ns()
+            decode += t1 - t0; convert += t2 - t1; encode += t3 - t2
+            seen.append_copy(e.seen.y); seen.append_copy(e.seen.u); seen.append_copy(e.seen.v)
+            if i % 7 == 3 { e.hold(); seen.append_copy(e.seen.y); seen.append_copy(e.seen.u); seen.append_copy(e.seen.v) }
+        }
+        std.sys.Fs.write(a[3], bloodcut.codec.mp4.file(e, 30, Option<bloodcut.codec.mp4.Sound>.None))?
+        std.sys.Fs.write(a[4], seen)?
+        std.sys.Stdio.eprintln("per picture: read PNG ${decode / n / 1000000} ms, colours ${convert / n / 1000000} ms, compress ${encode / n / 1000000} ms")
+    }
+}

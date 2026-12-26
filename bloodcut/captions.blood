@@ -1,0 +1,100 @@
+/// Word-by-word captions straight from words.json.
+namespace bloodcut.captions
+
+pub struct Group { from: f64, to: f64, words: Vec<bloodcut.project.Word> }
+
+priv fn weight(ws: Vec<bloodcut.project.Word>) -> f64 {
+    let n: u64 = 0
+    for w in ws { n += w.w.len() + 1 }
+    n.to_f64()
+}
+
+priv fn ends_phrase(w: str) -> bool { w.ends_with(".") || w.ends_with("?") || w.ends_with(":") || w.ends_with(",") }
+
+/// Breaks at punctuation or a new beat, then splits long phrases into even groups of about `limit` letters.
+pub fn group(words: Vec<bloodcut.project.Word>, duration: f64, limit: f64) -> Vec<Group> {
+    let sets: Vec<Vec<bloodcut.project.Word>> = []
+    let phrase: Vec<bloodcut.project.Word> = []
+    for i in 0..words.len() {
+        phrase.push(words[i].clone())
+        let last = i + 1 == words.len()
+        if last || words[i + 1].beat != words[i].beat || ends_phrase(words[i].w) {
+            let total = weight(phrase)
+            let parts = std.f64.ceil(total / limit)
+            let done: f64 = 1.0
+            let acc: f64 = 0.0
+            let part: Vec<bloodcut.project.Word> = []
+            for k in 0..phrase.len() {
+                part.push(phrase[k].clone())
+                acc += (phrase[k].w.len() + 1).to_f64()
+                let end = k + 1 == phrase.len()
+                if end || acc + phrase[k + 1].w.len().to_f64() / 2.0 > total * done / parts {
+                    sets.push(part.clone())
+                    part.clear()
+                    done += 1.0
+                }
+            }
+            phrase.clear()
+        }
+    }
+    let out: Vec<Group> = []
+    for g in 0..sets.len() {
+        let ws = sets[g].clone()
+        let from = std.num.max(0.0, ws[0].a - 0.05)
+        let spoken = ws[ws.len() - 1].b
+        let to = std.num.min(duration, spoken + 0.45)
+        if g + 1 < sets.len() {
+            let next = sets[g + 1][0].a
+            to = if next - spoken < 0.6 { next - 0.05 } else { std.num.min(next - 0.05, spoken + 0.45) }
+        }
+        out.push(Group { from, to, words: ws })
+    }
+    out
+}
+
+priv fn bare(w: str) -> str {
+    let end = w.len()
+    while end > 0 && (w.byte(end - 1) == ',' || w.byte(end - 1) == ':') { end -= 1 }
+    w[..end].clone()
+}
+
+/// The caption scene. `style` is extra CSS for the caption line, or "" for the default look.
+pub fn html(words: Vec<bloodcut.project.Word>, duration: f64, style: str) -> str {
+    let groups = group(words, duration, 20.0)
+    let out = "<style>.cap{position:absolute;left:120px;width:660px;top:1136px;text-align:center;opacity:0}.cap p{display:inline-block;margin:0;padding:8px 26px 12px;background:#1d1c20;color:#f6f4ee;font:400 64px/1.2 Anton;white-space:nowrap;$style}</style><div style=\"position:absolute;inset:0;z-index:50\">"
+    let js = ""
+    for g in 0..groups.len() {
+        out.push("<div class=\"cap\" id=\"cap$g\"><p>")
+        js.push("tl.set('#cap$g',{opacity:1},${groups[g].from});")
+        let n = groups[g].words.len()
+        for i in 0..n {
+            if i > 0 { out.push(" ") }
+            out.push("<span id=\"cw$g-$i\">${bare(groups[g].words[i].w)}</span>")
+            js.push("tl.set('#cw$g-$i',{color:'#edbd2e'},${groups[g].words[i].a});")
+            if i + 1 < n { js.push("tl.set('#cw$g-$i',{color:'#f6f4ee'},${groups[g].words[i + 1].a});") }
+        }
+        out.push("</p></div>")
+        js.push("tl.set('#cap$g',{opacity:0},${groups[g].to});")
+    }
+    "$out</div><script>scene((tl)=>{$js})</script>"
+}
+
+priv fn stamp(t: f64) -> str {
+    let ms = std.f64.round_ties_even(t * 1000.0).to_u64()
+    "${two(ms / 3600000)}:${two(ms / 60000 % 60)}:${two(ms / 1000 % 60)},${three(ms % 1000)}"
+}
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn three(n: u64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
+
+/// A subtitle file for YouTube.
+pub fn srt(words: Vec<bloodcut.project.Word>, duration: f64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for g in group(words, duration, 42.0) {
+        n += 1
+        let line = ""
+        for w in g.words { if line.len() > 0 { line.push(" ") }; line.push(w.w) }
+        out.push("$n\n${stamp(g.from)} --> ${stamp(g.to)}\n$line\n\n")
+    }
+    out
+}

@@ -1,0 +1,147 @@
+/// Turns a HyperFrames-style project folder into one self-contained page.
+namespace bloodcut.project
+
+pub struct Bad { why: str }
+impl std.Show for Bad {
+    fn show(b: Bad, mut out: str) { out.push(b.why) }
+}
+
+@derive(std.Json) pub struct Word { w: str, a: f64, b: f64, beat: str }
+
+pub fn bad(why: str) -> Bad { Bad { why: why.clone() } }
+
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { Bad } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail bad("can't read $path"),
+        std.Malformed { .. } => fail bad("$path isn't UTF-8 text"),
+    }
+}
+
+/// The value of `name="..."` inside one tag.
+pub fn attr(tag: str, name: str) -> Option<str> {
+    let key = " $name=\""
+    let at = try { tag.find(key)? } catch { std.NotFound {} => return Option.None }
+    let from = at + key.len()
+    let to = try { tag.find_from("\"", from)? } catch { std.NotFound {} => return Option.None }
+    Option.Some(tag[from..to].clone())
+}
+
+/// What's between `<template>` and the last `</template>`, or the whole file if there's no template.
+pub fn template_body(html: str) -> str {
+    let open = try { html.find("<template>")? } catch { std.NotFound {} => return html.clone() }
+    let from = open + 10
+    let end = html.len()
+    let at = from
+    while true {
+        let next = try { html.find_from("</template>", at)? } catch { std.NotFound {} => break }
+        end = next
+        at = next + 11
+    }
+    html[from..end].clone()
+}
+
+priv fn scene_block(id: str, body: str) -> str {
+    "<script>__bf.begin(\"$id\")</script>$body<script>__bf.end()</script>"
+}
+
+/// Fills every scene host with its HTML. `load` is the project folder.
+pub fn inline_scenes(html: str, dir: str, words: Vec<Word>, duration: f64) -> str needs { std.sys.Fs } fails { Bad } {
+    let out = ""
+    let at: u64 = 0
+    while true {
+        let open = try { html.find_from("<", at)? } catch { std.NotFound {} => break }
+        let close = try { html.find_from(">", open)? } catch { std.NotFound {} => break }
+        let tag = html[open..close + 1].clone()
+        out.push(html[at..close + 1])
+        at = close + 1
+        let id = attr(tag, "data-composition-id") ?? ""
+        if attr(tag, "data-composition-src") is .Some(src) {
+            let body = template_body(read(std.path.join(dir, src))?)
+            out.push(scene_block(id, body))
+        } else if attr(tag, "data-captions") is .Some(style) {
+            out.push(scene_block(id, bloodcut.captions.html(words, duration, style)))
+        }
+    }
+    out.push(html[at..])
+    out
+}
+
+/// Swaps the CDN's GSAP for the local copy and adds the runtime, so a render never needs the internet.
+pub fn wire(html: str, dir: str, home: str, words_json: str) -> str {
+    let out = html.clone()
+    let at: u64 = 0
+    while true {
+        let open = try { out.find_from("<script", at)? } catch { std.NotFound {} => break }
+        let close = try { out.find_from(">", open)? } catch { std.NotFound {} => break }
+        let src = attr(out[open..close + 1].clone(), "src") ?? ""
+        if src.contains("gsap") && src.starts_with("http") {
+            out = "${out[..open].clone()}<script src=\"file://$home/runtime/gsap.min.js\">${out[close + 1..].clone()}"
+        }
+        at = open + 7
+    }
+    let safe = words_json.replace("</", "<\\/")
+    let head = "<head><base href=\"file://$dir/\"><script>window.__words=$safe</script><script src=\"file://$home/runtime/runtime.js\"></script>"
+    out = out.replace("<head>", head)
+    out.replace("</head>", "<script>__bf.wrapKit()</script></head>")
+}
+
+pub fn words_of(json: str) -> Vec<Word> fails { Bad } {
+    try { std.json.decode<Vec<Word>>(json)? } catch { std.json.Bad { .. } => fail bad("words.json isn't a list of {w, a, b, beat}") }
+}
+
+/// Builds the page and returns its HTML.
+pub fn compile(dir: str, home: str) -> str needs { std.sys.Fs } fails { Bad } {
+    let html = read(std.path.join(dir, "index.html"))?
+    let words_path = std.path.join(dir, "words.json")
+    let words_json = if (std.sys.Fs.exists(words_path) ?? false) { read(words_path)? } else { "[]" }
+    let words = words_of(words_json)?
+    let duration = root_duration(html)
+    wire(inline_scenes(html, dir, words, duration)?, dir, home, words_json)
+}
+
+priv fn root_duration(html: str) -> f64 {
+    let at = try { html.find("id=\"root\"")? } catch { std.NotFound {} => return 0.0 }
+    let close = try { html.find_from(">", at)? } catch { std.NotFound {} => return 0.0 }
+    let text = attr(" ${html[at..close].clone()}", "data-duration") ?? "0"
+    std.num.parse_f64(text) ?? 0.0
+}
+
+/// Width and height from the root element, 1080 by 1920 if it doesn't say.
+pub fn size(html: str) -> (u64, u64) {
+    let at = try { html.find("id=\"root\"")? } catch { std.NotFound {} => return (1080, 1920) }
+    let close = try { html.find_from(">", at)? } catch { std.NotFound {} => return (1080, 1920) }
+    let tag = " ${html[at..close].clone()}"
+    let w = std.num.parse_u64(attr(tag, "data-width") ?? "1080") ?? 1080
+    let h = std.num.parse_u64(attr(tag, "data-height") ?? "1920") ?? 1920
+    (w, h)
+}
+
+/// Turns every `<video src>` into a picture whose frames are on disk, named by the run's own temporary prefix.
+pub fn films(html: str, dir: str, tmp: str, ffmpeg: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Bad } {
+    let rate = fps(html)
+    let out = ""
+    let at: u64 = 0
+    let n: u64 = 0
+    while true {
+        let open = try { html.find_from("<video", at)? } catch { std.NotFound {} => break }
+        let close = try { html.find_from(">", open)? } catch { std.NotFound {} => break }
+        let tag = html[open..close + 1].clone()
+        let src = attr(tag, "src") ?? ""
+        if src.is_empty() { fail bad("a <video> needs its src on the tag itself") }
+        n += 1
+        let folder = "$tmp-film$n"
+        let count = bloodcut.render.unpack(ffmpeg, std.path.join(dir, src), folder, rate)?
+        out.push(html[at..open])
+        out.push(tag.replace("<video", "<img data-film=\"file://$folder\" data-count=\"$count\"").replace(" src=\"$src\"", ""))
+        at = close + 1
+    }
+    out.push(html[at..])
+    out
+}
+
+/// Frames per second from the root element, 30 if it doesn't say.
+pub fn fps(html: str) -> str {
+    let at = try { html.find("id=\"root\"")? } catch { std.NotFound {} => return "30" }
+    let close = try { html.find_from(">", at)? } catch { std.NotFound {} => return "30" }
+    attr(" ${html[at..close].clone()}", "data-fps") ?? "30"
+}

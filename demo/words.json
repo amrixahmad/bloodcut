@@ -1,0 +1,14 @@
+[
+  {"w": "This", "a": 0.2, "b": 0.48, "beat": "hook"},
+  {"w": "page", "a": 0.52, "b": 0.8, "beat": "hook"},
+  {"w": "is", "a": 0.84, "b": 1.12, "beat": "hook"},
+  {"w": "now", "a": 1.16, "b": 1.44, "beat": "hook"},
+  {"w": "a", "a": 1.48, "b": 1.76, "beat": "hook"},
+  {"w": "video.", "a": 1.8, "b": 2.08, "beat": "hook"},
+  {"w": "Repeated", "a": 2.8, "b": 3.16, "beat": "chart"},
+  {"w": "frames", "a": 3.2, "b": 3.56, "beat": "chart"},
+  {"w": "are", "a": 3.6, "b": 3.96, "beat": "chart"},
+  {"w": "drawn", "a": 4.0, "b": 4.36, "beat": "chart"},
+  {"w": "only", "a": 4.4, "b": 4.76, "beat": "chart"},
+  {"w": "once.", "a": 4.8, "b": 5.16, "beat": "chart"}
+]

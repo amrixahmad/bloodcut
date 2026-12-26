@@ -1,0 +1,111 @@
+/// The paper, marker and whoosh sounds, made from scratch and mixed onto one track.
+namespace bloodcut.sound
+
+priv const RATE: f64 = 48000.0
+priv const TAU: f64 = 6.283185307179586
+
+@derive(std.Json) pub struct Cue { name: str, at: f64, volume: f64 }
+
+/// Seeded noise, close to a normal distribution, so every build sounds the same.
+priv struct Noise { state: u64 }
+priv fn Noise.next(mut n: Noise) -> f64 {
+    let sum: f64 = 0.0
+    for _ in 0..12 {
+        n.state = n.state ^ (n.state << 13)
+        n.state = n.state ^ (n.state >> 7)
+        n.state = n.state ^ (n.state << 17)
+        sum += (n.state % 1000000).to_f64() / 1000000.0
+    }
+    sum - 6.0
+}
+
+priv fn noise(mut n: Noise, count: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for _ in 0..count { out.push(n.next()) }
+    out
+}
+
+/// Moving average over `k` samples: a simple low-pass filter.
+priv fn soften(x: Vec<f64>, k: u64, count: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let sum: f64 = 0.0
+    for i in 0..k { sum += x[i] }
+    for i in 0..count {
+        out.push(sum / k.to_f64())
+        sum += x[i + k] - x[i]
+    }
+    out
+}
+
+priv fn env(t: f64, attack: f64, decay: f64) -> f64 { std.num.min(1.0, t / attack) * std.f64.exp(-t / decay) }
+priv fn bell(i: u64, n: u64) -> f64 { 0.5 - 0.5 * std.f64.cos(TAU * i.to_f64() / (n - 1).to_f64()) }
+
+pub fn known(name: str) -> bool {
+    name == "slap" || name == "thud" || name == "marker" || name == "whoosh" || name == "tick" || name == "fall"
+}
+
+priv fn make(name: str) -> Vec<f64> {
+    let r = Noise { state: 88172645463325252 }
+    let seconds = if name == "slap" { 0.13 } else if name == "thud" { 0.3 } else if name == "tick" { 0.03 } else if name == "fall" { 0.55 } else { 0.4 }
+    let n = (seconds * RATE).to_u64()
+    let raw = noise(mut r, n + 100)
+    let low = soften(raw, if name == "slap" { 12u64 } else if name == "thud" { 20u64 } else if name == "marker" { 3u64 } else { 40u64 }, n)
+    let lower = soften(raw, 30, n)
+    let out: Vec<f64> = []
+    let phase: f64 = 0.0
+    for i in 0..n {
+        let t = i.to_f64() / RATE
+        phase += 520.0 * std.f64.exp(-t / 0.45) / RATE
+        out.push(if name == "slap" {
+            1.8 * low[i] * env(t, 0.001, 0.025) + 0.6 * std.f64.sin(TAU * 95.0 * t) * env(t, 0.002, 0.035)
+        } else if name == "thud" {
+            std.f64.sin(TAU * (52.0 + 40.0 * std.f64.exp(-t / 0.03)) * t) * env(t, 0.002, 0.09) + 0.8 * low[i] * env(t, 0.001, 0.04)
+        } else if name == "marker" {
+            (low[i] - lower[i]) * (0.6 + 0.4 * std.f64.sin(TAU * 9.0 * t)) * bell(i, n)
+        } else if name == "whoosh" {
+            low[i] * bell(i, n)
+        } else if name == "tick" {
+            raw[i] * env(t, 0.0005, 0.004)
+        } else {
+            std.f64.sin(TAU * phase) * bell(i, n)
+        })
+    }
+    let top: f64 = 0.000001
+    for v in out { top = std.num.max(top, std.f64.abs(v)) }
+    for i in 0..n { out[i] = out[i] / top }
+    out
+}
+
+/// A 48 kHz mono WAV with every cue in place.
+pub fn wav(cues: Vec<Cue>, seconds: f64) -> Vec<u8> {
+    let total = (seconds * RATE).to_u64()
+    let bus: Vec<f64> = Vec.filled<f64>(total, 0.0)
+    let made: Map<str, Vec<f64>> = Map.new()
+    for c in cues {
+        if !made.contains(c.name) { made.insert(c.name.clone(), make(c.name)) }
+        let s = made.get(c.name) ?? Vec.new<f64>()
+        let at = (std.num.max(0.0, c.at) * RATE).to_u64()
+        for i in 0..s.len() { if at + i < total { bus[at + i] += s[i] * c.volume * 0.32 } }
+    }
+    let out = std.bytes.Bytes.with_capacity(44 + total * 2)
+    let size = (total * 2).to_u32()
+    out.push_str("RIFF"); out.push_u32_le(36u32 + size); out.push_str("WAVEfmt ")
+    out.push_u32_le(16); out.push_u16_le(1); out.push_u16_le(1); out.push_u32_le(48000); out.push_u32_le(96000)
+    out.push_u16_le(2); out.push_u16_le(16); out.push_str("data"); out.push_u32_le(size)
+    for v in bus {
+        let sample = (std.num.clamp(v, -0.9, 0.9) * 32767.0).to_i64()
+        out.push_u16_le(sample.to_u16())
+    }
+    out.into_vec()
+}
+
+test "a cue lands where it should" {
+    let w = wav([Cue { name: "slap", at: 0.5, volume: 1.0 }], 1.0)
+    assert w.len() == 44 + 96000
+    let early: u64 = 0
+    for i in 44u64..47044u64 { early += w[i].to_u64() }
+    assert early == 0
+    let later: u64 = 0
+    for i in 48044u64..58044u64 { later += w[i].to_u64() }
+    assert later > 0
+}

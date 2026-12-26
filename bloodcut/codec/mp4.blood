@@ -1,0 +1,147 @@
+/// Writes an MP4 file: H.264 video and AAC sound, with the index at the front so it can start playing at once.
+namespace bloodcut.codec.mp4
+
+pub struct Sound { frames: Vec<Vec<u8>>, config: Vec<u8>, length: u64, delay: u64, rate: u64 }
+
+priv fn u32(mut o: Vec<u8>, v: u64) { o.push((v >> 24).to_u8()); o.push((v >> 16).to_u8()); o.push((v >> 8).to_u8()); o.push(v.to_u8()) }
+priv fn u16(mut o: Vec<u8>, v: u64) { o.push((v >> 8).to_u8()); o.push(v.to_u8()) }
+priv fn zeros(mut o: Vec<u8>, n: u64) { for _ in 0..n { o.push(0) } }
+priv fn text(mut o: Vec<u8>, s: str) { let b: [u8] = s; for c in b { o.push(c) } }
+
+/// One box: length, name, contents.
+priv fn wrap(name: str, body: Vec<u8>) -> Vec<u8> {
+    let o = Vec.with_capacity<u8>(body.len() + 8)
+    u32(mut o, body.len() + 8); text(mut o, name); o.append_copy(body)
+    o
+}
+priv fn group(name: str, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for p in parts { b.append_copy(p) }
+    wrap(name, b)
+}
+priv fn matrix(mut o: Vec<u8>) { for v in [65536u64, 0, 0, 0, 65536, 0, 0, 0, 1073741824] { u32(mut o, v) } }
+
+priv fn track_head(id: u64, ms: u64, sound: bool, w: u64, h: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    u32(mut b, 3); zeros(mut b, 8); u32(mut b, id); zeros(mut b, 4); u32(mut b, ms); zeros(mut b, 8)
+    u16(mut b, 0); u16(mut b, if sound { 1u64 } else { 0u64 }); u16(mut b, if sound { 256u64 } else { 0u64 }); u16(mut b, 0)
+    matrix(mut b); u32(mut b, w << 16); u32(mut b, h << 16)
+    wrap("tkhd", b)
+}
+priv fn edit(ms: u64, from: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    u32(mut b, 0); u32(mut b, 1); u32(mut b, ms); u32(mut b, from); u32(mut b, 65536)
+    group("edts", [wrap("elst", b)])
+}
+priv fn media_head(scale: u64, length: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    u32(mut b, 0); zeros(mut b, 8); u32(mut b, scale); u32(mut b, length); u16(mut b, 0x55C4); u16(mut b, 0)
+    wrap("mdhd", b)
+}
+priv fn handler(kind: str, name: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    zeros(mut b, 8); text(mut b, kind); zeros(mut b, 12); text(mut b, name); b.push(0)
+    wrap("hdlr", b)
+}
+priv fn data_info() -> Vec<u8> {
+    let b: Vec<u8> = []
+    u32(mut b, 0); u32(mut b, 1); u32(mut b, 12); text(mut b, "url "); u32(mut b, 1)
+    group("dinf", [wrap("dref", b)])
+}
+
+/// Sample sizes, times and places, shared by both tracks. One chunk per second or so.
+priv fn tables(described: Vec<u8>, step: u64, last_step: u64, sizes: Vec<u64>, keys: Vec<u64>, chunk: u64, places: Vec<u64>) -> Vec<u8> {
+    let sd: Vec<u8> = []; u32(mut sd, 0); u32(mut sd, 1); sd.append_copy(described)
+    let n = sizes.len()
+    let ts: Vec<u8> = []; u32(mut ts, 0)
+    if last_step == step || n < 2 { u32(mut ts, 1); u32(mut ts, n); u32(mut ts, step) }
+    else { u32(mut ts, 2); u32(mut ts, n - 1); u32(mut ts, step); u32(mut ts, 1); u32(mut ts, last_step) }
+    let sc: Vec<u8> = []; u32(mut sc, 0)
+    let whole = n / chunk; let rest = n % chunk
+    u32(mut sc, (if whole > 0 { 1u64 } else { 0u64 }) + (if rest > 0 { 1u64 } else { 0u64 }))
+    if whole > 0 { u32(mut sc, 1); u32(mut sc, chunk); u32(mut sc, 1) }
+    if rest > 0 { u32(mut sc, whole + 1); u32(mut sc, rest); u32(mut sc, 1) }
+    let sz: Vec<u8> = []; u32(mut sz, 0); u32(mut sz, 0); u32(mut sz, n)
+    for s in sizes { u32(mut sz, s) }
+    let co: Vec<u8> = []; u32(mut co, 0); u32(mut co, places.len())
+    for p in places { u32(mut co, p) }
+    let parts: Vec<Vec<u8>> = [wrap("stsd", sd), wrap("stts", ts)]
+    if keys.len() > 0 { let ss: Vec<u8> = []; u32(mut ss, 0); u32(mut ss, keys.len()); for k in keys { u32(mut ss, k) }; parts.push(wrap("stss", ss)) }
+    parts.push(wrap("stsc", sc)); parts.push(wrap("stsz", sz)); parts.push(wrap("stco", co))
+    group("stbl", parts)
+}
+
+priv fn video_entry(e: bloodcut.codec.video.Encoder, fps: u64) -> Vec<u8> {
+    let s = bloodcut.codec.h264.sps(e.source.w, e.source.h, e.shown_w, e.shown_h, fps)
+    let sps = bloodcut.codec.h264.nal(0x67, s); let pps = bloodcut.codec.h264.nal(0x68, bloodcut.codec.h264.pps(e.qp))
+    let c: Vec<u8> = [1, 66, 0xC0, s[2], 0xFF, 0xE1]
+    u16(mut c, sps.len() - 4); c.append_copy(sps.slice(4, sps.len())); c.push(1); u16(mut c, pps.len() - 4); c.append_copy(pps.slice(4, pps.len()))
+    let k: Vec<u8> = []; text(mut k, "nclx"); u16(mut k, 1); u16(mut k, 1); u16(mut k, 1); k.push(0)
+    let b: Vec<u8> = []
+    zeros(mut b, 6); u16(mut b, 1); zeros(mut b, 16); u16(mut b, e.shown_w); u16(mut b, e.shown_h)
+    u32(mut b, 0x480000); u32(mut b, 0x480000); zeros(mut b, 4); u16(mut b, 1); zeros(mut b, 32); u16(mut b, 24); u16(mut b, 0xFFFF)
+    b.append_copy(wrap("avcC", c)); b.append_copy(wrap("colr", k))
+    wrap("avc1", b)
+}
+
+priv fn sound_entry(s: Sound) -> Vec<u8> {
+    let bytes: u64 = 0
+    for f in s.frames { bytes += f.len() }
+    let rate = bytes * 8 * s.rate / std.num.max(1u64, s.frames.len() * 1024)
+    let d: Vec<u8> = []
+    u32(mut d, 0)
+    let n = s.config.len()
+    d.push(3); d.push((23 + n).to_u8()); u16(mut d, 2); d.push(0)
+    d.push(4); d.push((15 + n).to_u8()); d.push(0x40); d.push(0x15); d.push(0); u16(mut d, 0x1800); u32(mut d, rate); u32(mut d, rate)
+    d.push(5); d.push(n.to_u8()); d.append_copy(s.config)
+    d.push(6); d.push(1); d.push(2)
+    let b: Vec<u8> = []
+    zeros(mut b, 6); u16(mut b, 1); zeros(mut b, 8); u16(mut b, 2); u16(mut b, 16); zeros(mut b, 4); u32(mut b, s.rate << 16)
+    b.append_copy(wrap("esds", d))
+    wrap("mp4a", b)
+}
+
+priv fn index(e: bloodcut.codec.video.Encoder, fps: u64, sound: Option<Sound>, video_at: Vec<u64>, sound_at: Vec<u64>) -> Vec<u8> {
+    let n = e.samples.len(); let ms = n * 1000 / fps
+    let sizes: Vec<u64> = []; let keys: Vec<u64> = []
+    for i in 0..n { sizes.push(e.samples[i].data.len()); if e.samples[i].key { keys.push(i + 1) } }
+    let mh: Vec<u8> = []
+    u32(mut mh, 0); zeros(mut mh, 8); u32(mut mh, 1000); u32(mut mh, ms); u32(mut mh, 65536); u16(mut mh, 256); zeros(mut mh, 10)
+    matrix(mut mh); zeros(mut mh, 24); u32(mut mh, 3)
+    let vm: Vec<u8> = []; u32(mut vm, 1); zeros(mut vm, 8)
+    let picture = group("trak", [track_head(1, ms, false, e.shown_w, e.shown_h), edit(ms, 0),
+        group("mdia", [media_head(fps * 512, n * 512), handler("vide", "Video"),
+            group("minf", [wrap("vmhd", vm), data_info(), tables(video_entry(e, fps), 512, 512, sizes, keys, fps, video_at)])])])
+    let parts: Vec<Vec<u8>> = [wrap("mvhd", mh), picture]
+    if sound is .Some(s) {
+        let asizes: Vec<u64> = []
+        for f in s.frames { asizes.push(f.len()) }
+        let sm: Vec<u8> = []; zeros(mut sm, 8)
+        parts.push(group("trak", [track_head(2, ms, true, 0, 0), edit(ms, s.delay),
+            group("mdia", [media_head(s.rate, s.frames.len() * 1024), handler("soun", "Sound"),
+                group("minf", [wrap("smhd", sm), data_info(), tables(sound_entry(s), 1024, 1024, asizes, [], 47, sound_at)])])]))
+    }
+    group("moov", parts)
+}
+
+/// The whole file. Sound and picture take turns, about a second at a time.
+pub fn file(e: bloodcut.codec.video.Encoder, fps: u64, sound: Option<Sound>) -> Vec<u8> {
+    let head: Vec<u8> = []; text(mut head, "isom"); u32(mut head, 512); text(mut head, "isomiso2avc1mp41")
+    let front = wrap("ftyp", head)
+    let n = e.samples.len()
+    let sn = if sound is .Some(s) { s.frames.len() } else { 0u64 }
+    // the index's own size doesn't depend on where things are, so build it once to measure and once for real
+    let video_at: Vec<u64> = []; let sound_at: Vec<u64> = []
+    let body = Vec.with_capacity<u8>(4194304)
+    let i: u64 = 0; let j: u64 = 0
+    while i < n || j < sn {
+        if i < n { video_at.push(body.len()); let end = std.num.min(n, i + fps); while i < end { body.append_copy(e.samples[i].data); i += 1 } }
+        if j < sn { sound_at.push(body.len()); let end = std.num.min(sn, j + 47); if sound is .Some(s) { while j < end { body.append_copy(s.frames[j]); j += 1 } } }
+    }
+    let base = front.len() + index(e, fps, sound, video_at, sound_at).len() + 8
+    for k in 0..video_at.len() { video_at[k] += base }
+    for k in 0..sound_at.len() { sound_at[k] += base }
+    let out = Vec.with_capacity<u8>(base + body.len())
+    out.append_copy(front); out.append_copy(index(e, fps, sound, video_at, sound_at)); out.append_copy(wrap("mdat", body))
+    out
+}

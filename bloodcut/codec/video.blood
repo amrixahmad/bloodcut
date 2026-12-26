@@ -1,0 +1,97 @@
+/// Pictures in, compressed video samples out.
+namespace bloodcut.codec.video
+
+/// How the MP4 needs each frame: its bytes, and whether playback can start there.
+pub struct Sample { data: Vec<u8>, key: bool }
+
+pub struct Encoder {
+    shown_w: u64, shown_h: u64, qp: u64, key_every: u64, slices: Vec<bloodcut.codec.h264.SliceJob>,
+    source: bloodcut.codec.h264.Frame, seen: bloodcut.codec.h264.Frame,
+    count: u64, since_key: u64, keys: u64, samples: Vec<Sample>,
+}
+
+pub fn blank(w: u64, h: u64) -> bloodcut.codec.h264.Frame {
+    bloodcut.codec.h264.Frame { w, h, y: Vec.filled<u8>(w * h, 16), u: Vec.filled<u8>(w * h / 4, 128), v: Vec.filled<u8>(w * h / 4, 128) }
+}
+
+/// `key_every`: a playable starting point at least this often, in frames.
+pub fn Encoder.new(shown_w: u64, shown_h: u64, qp: u64, key_every: u64) -> Encoder {
+    let w = (shown_w + 15) / 16 * 16; let h = (shown_h + 15) / 16 * 16
+    let slices: Vec<bloodcut.codec.h264.SliceJob> = []
+    let rows = h / 16; let parts = std.num.min(4u64, rows)
+    for i in 0..parts { let top = rows * i / parts; slices.push(bloodcut.codec.h264.SliceJob { top, rows: rows * (i + 1) / parts - top }) }
+    Encoder { shown_w, shown_h, qp, key_every, slices, source: blank(w, h), seen: blank(w, h), count: 0, since_key: 0, keys: 0, samples: [] }
+}
+
+/// RGBA to the video's own colours (BT.709, limited range), at half resolution for the two colour planes.
+@overflow(wrap) pub fn from_rgba(px: [u8], shown_w: u64, shown_h: u64) -> bloodcut.codec.h264.Frame requires px.len() >= shown_w * shown_h * 4 {
+    let f = blank((shown_w + 15) / 16 * 16, (shown_h + 15) / 16 * 16)
+    let w = f.w; let h = f.h
+    for y in 0..h {
+        let line = std.num.min(y, shown_h - 1) * shown_w * 4
+        for x in 0..shown_w {
+            let k = line + x * 4
+            f.y[y * w + x] = ((11966 * px[k].to_i32() + 40254 * px[k + 1].to_i32() + 4064 * px[k + 2].to_i32() + 1081344) >> 16).to_u8()
+        }
+        for x in shown_w..w { f.y[y * w + x] = f.y[y * w + shown_w - 1] }
+    }
+    let cw = w / 2; let shown_cw = (shown_w + 1) / 2
+    for y in 0..h / 2 {
+        let a = std.num.min(2 * y, shown_h - 1) * shown_w * 4; let b = std.num.min(2 * y + 1, shown_h - 1) * shown_w * 4
+        for x in 0..shown_cw {
+            let l = x * 8; let r = std.num.min(2 * x + 1, shown_w - 1) * 4
+            let red = px[a + l].to_i32() + px[a + r].to_i32() + px[b + l].to_i32() + px[b + r].to_i32()
+            let green = px[a + l + 1].to_i32() + px[a + r + 1].to_i32() + px[b + l + 1].to_i32() + px[b + r + 1].to_i32()
+            let blue = px[a + l + 2].to_i32() + px[a + r + 2].to_i32() + px[b + l + 2].to_i32() + px[b + r + 2].to_i32()
+            f.u[y * cw + x] = ((28784 * blue - 6596 * red - 22188 * green + 33685504) >> 18).to_u8()
+            f.v[y * cw + x] = ((28784 * red - 26145 * green - 2639 * blue + 33685504) >> 18).to_u8()
+        }
+        for x in shown_cw..cw { f.u[y * cw + x] = f.u[y * cw + shown_cw - 1]; f.v[y * cw + x] = f.v[y * cw + shown_cw - 1] }
+    }
+    f
+}
+
+/// Adds a new picture.
+pub fn Encoder.add(mut e: Encoder, move next: bloodcut.codec.h264.Frame) needs { std.tasks.Tasks } {
+    let key = e.count == 0 || e.since_key >= e.key_every
+    if key { e.since_key = 0; e.keys += 1 }
+    let plan = bloodcut.codec.h264.Plan { qp: e.qp, number: e.since_key, idr: key, idr_id: e.keys }
+    let last: view bloodcut.codec.h264.Frame = e.source
+    let seen: view bloodcut.codec.h264.Frame = e.seen
+    let parts = std.tasks.par_map(e.slices) { j => bloodcut.codec.h264.slice(next, last, seen, plan, j.top, j.rows) }
+    let size: u64 = 0
+    for p in parts { size += p.nal.len() }
+    let data = Vec.with_capacity<u8>(size)
+    let w = next.w
+    let out = bloodcut.codec.h264.Frame { w, h: next.h, y: Vec.with_capacity<u8>(w * next.h), u: Vec.with_capacity<u8>(w * next.h / 4), v: Vec.with_capacity<u8>(w * next.h / 4) }
+    for p in parts { data.append_copy(p.nal); out.y.append_copy(p.y); out.u.append_copy(p.u); out.v.append_copy(p.v) }
+    e.seen = move out
+    e.source = move next
+    e.samples.push(Sample { data, key })
+    e.count += 1; e.since_key += 1
+}
+
+/// Holds the last picture for one more frame. Costs about ten bytes a slice.
+pub fn Encoder.hold(mut e: Encoder) {
+    let data: Vec<u8> = []
+    let mbw = e.source.w / 16
+    for j in e.slices {
+        let b = bloodcut.codec.Bits.new()
+        b.ue(j.top * mbw); b.ue(5); b.ue(0); b.put(8, e.since_key & 255); b.put(2, 0); b.put(1, 0); b.ue(0); b.ue(1)
+        b.ue(j.rows * mbw)
+        b.close()
+        data.append_copy(bloodcut.codec.h264.nal(0x61, b.out))
+    }
+    e.samples.push(Sample { data, key: false })
+    e.count += 1; e.since_key += 1
+}
+
+test "colours land where BT.709 puts them" {
+    let px: Vec<u8> = []
+    for _ in 0..256 { px.push(255); px.push(255); px.push(255); px.push(255) }
+    let f = from_rgba(px, 16, 16)
+    assert f.y[0] == 235
+    assert f.u[0] == 128
+    let black = Vec.filled<u8>(1024, 0)
+    assert from_rgba(black, 16, 16).y[5] == 16
+}
